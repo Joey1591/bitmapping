@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<title>빛매핑</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;font-family:-apple-system,system-ui,sans-serif}
+  #stage{position:fixed;inset:0;background:#000}
+  .layer{position:absolute;left:0;top:0;transform-origin:0 0;overflow:hidden;background:#000}
+  .layer>video,.layer>img,.layer>canvas{display:block;width:100%;height:100%;object-fit:fill;pointer-events:none}
+  .layer.sel{outline:2px solid #3cf;outline-offset:-2px}
+  body.show .layer.sel{outline:none}
+  .h{position:fixed;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;
+     border:3px solid #3cf;background:rgba(51,204,255,.25);box-sizing:border-box;z-index:10}
+  .h.mv{border-color:#fc3;background:rgba(255,204,51,.25);width:52px;height:52px;margin:-26px 0 0 -26px}
+  .h::after{content:'';position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:50%}
+  body.show .h,body.show #bar{display:none}
+  #bar{position:fixed;left:50%;bottom:calc(10px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:20;
+       display:flex;flex-wrap:wrap;gap:6px;justify-content:center;max-width:96vw;
+       background:rgba(30,30,30,.9);padding:8px;border-radius:14px}
+  #bar button{font-size:15px;padding:9px 12px;border:0;border-radius:9px;background:#444;color:#fff}
+  #bar button.on{background:#3cf;color:#000}
+  #bar button.go{background:#2a5}
+  #hint{position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:30;color:#fff;background:rgba(0,0,0,.7);
+        padding:8px 14px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .4s;pointer-events:none}
+  #hint.on{opacity:1}
+  #empty{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#888;font-size:17px;
+         text-align:center;line-height:1.6;pointer-events:none}
+  input[type=file]{display:none}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="empty">아래 <b>&nbsp;+ 영상·사진&nbsp;</b> 을 눌러 시작하세요<br>폰은 가로로 돌려서 쓰세요</div>
+<div id="bar">
+  <button id="bAdd">+ 영상·사진</button>
+  <button id="bNext">다음 도형</button>
+  <button id="bGrid">격자</button>
+  <button id="bPlay">재생/멈춤</button>
+  <button id="bSound">소리</button>
+  <button id="bUp">맨 앞</button>
+  <button id="bReset">가운데로</button>
+  <button id="bDel">지우기</button>
+  <button id="bFull">전체화면</button>
+  <button id="bShow" class="go">▶ 공연 모드</button>
+</div>
+<div id="hint"></div>
+<input id="file" type="file" accept="video/*,image/*">
+<script>
+'use strict';
+// ---------- 원근 변환(모서리 4개 맞추기) ----------
+function solve(A,b){ // 가우스 소거 8x8
+  const n=b.length;
+  for(let i=0;i<n;i++){
+    let m=i;for(let r=i+1;r<n;r++)if(Math.abs(A[r][i])>Math.abs(A[m][i]))m=r;
+    [A[i],A[m]]=[A[m],A[i]];[b[i],b[m]]=[b[m],b[i]];
+    for(let r=i+1;r<n;r++){const f=A[r][i]/A[i][i];for(let c=i;c<n;c++)A[r][c]-=f*A[i][c];b[r]-=f*b[i];}
+  }
+  const x=new Array(n);
+  for(let i=n-1;i>=0;i--){let s=b[i];for(let c=i+1;c<n;c++)s-=A[i][c]*x[c];x[i]=s/A[i][i];}
+  return x;
+}
+function matrix3d(w,h,dst){ // 0,0 w,0 w,h 0,h  ->  dst[4]
+  const src=[[0,0],[w,0],[w,h],[0,h]],A=[],b=[];
+  for(let i=0;i<4;i++){
+    const [x,y]=src[i],[u,v]=dst[i];
+    A.push([x,y,1,0,0,0,-u*x,-u*y]);b.push(u);
+    A.push([0,0,0,x,y,1,-v*x,-v*y]);b.push(v);
+  }
+  const k=solve(A,b);
+  if(k.some(v=>!isFinite(v)))return null;
+  const [a,b1,c,d,e,f,g,h2]=k;
+  return `matrix3d(${a},${d},0,${g},${b1},${e},0,${h2},0,0,1,0,${c},${f},0,1)`;
+}
+
+// ---------- 저장(배치는 localStorage, 파일은 IndexedDB) ----------
+const KEY='bitmapping.v1';
+let db=null;
+const dbReady=new Promise(res=>{
+  try{const r=indexedDB.open('bitmapping',1);
+    r.onupgradeneeded=()=>r.result.createObjectStore('media');
+    r.onsuccess=()=>{db=r.result;res();};r.onerror=()=>res();
+  }catch(e){res();}
+});
+function idb(mode,fn){return new Promise((res,rej)=>{if(!db)return res(null);
+  const t=db.transaction('media',mode),s=t.objectStore('media'),q=fn(s);
+  t.oncomplete=()=>res(q&&q.result);t.onerror=()=>rej(t.error);});}
+const putMedia=(id,blob)=>idb('readwrite',s=>s.put(blob,id));
+const getMedia=id=>idb('readonly',s=>s.get(id));
+const delMedia=id=>idb('readwrite',s=>s.delete(id));
+
+// ---------- 상태 ----------
+const stage=document.getElementById('stage');
+let layers=[];   // {id,kind,w,h,pts:[[x,y]x4] (0~1),muted,el,media}
+let sel=-1, grid=false;
+const W=()=>window.innerWidth, H=()=>window.innerHeight;
+
+function save(){
+  localStorage.setItem(KEY,JSON.stringify(layers.map(l=>({id:l.id,kind:l.kind,w:l.w,h:l.h,pts:l.pts,muted:l.muted}))));
+}
+function defaultPts(w,h){
+  const s=Math.min(.6*W()/w,.6*H()/h),pw=w*s/W(),ph=h*s/H(),x=(1-pw)/2,y=(1-ph)/2;
+  return [[x,y],[x+pw,y],[x+pw,y+ph],[x,y+ph]];
+}
+
+function gridCanvas(w,h){
+  const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');
+  g.fillStyle='#000';g.fillRect(0,0,w,h);g.strokeStyle='#fff';g.lineWidth=3;
+  for(let i=0;i<=10;i++){g.beginPath();g.moveTo(i*w/10,0);g.lineTo(i*w/10,h);g.stroke();
+                         g.beginPath();g.moveTo(0,i*h/10);g.lineTo(w,i*h/10);g.stroke();}
+  g.strokeStyle='#f33';g.lineWidth=8;g.strokeRect(4,4,w-8,h-8);
+  g.beginPath();g.moveTo(0,0);g.lineTo(w,h);g.moveTo(w,0);g.lineTo(0,h);g.stroke();
+  return c;
+}
+
+function buildEl(l,url){
+  const el=document.createElement('div');el.className='layer';
+  el.style.width=l.w+'px';el.style.height=l.h+'px';
+  let m;
+  if(l.kind==='video'){
+    m=document.createElement('video');m.src=url;m.loop=true;m.muted=l.muted;m.playsInline=true;
+    m.setAttribute('playsinline','');m.setAttribute('webkit-playsinline','');m.autoplay=true;m.preload='auto';
+    m.play().catch(()=>{});
+  }else{m=document.createElement('img');m.src=url;}
+  el.appendChild(m);
+  const gc=gridCanvas(l.w,l.h);gc.style.display='none';el.appendChild(gc);
+  l.el=el;l.media=m;l.grid=gc;
+  stage.appendChild(el);
+}
+
+function render(){
+  document.getElementById('empty').style.display=layers.length?'none':'flex';
+  layers.forEach((l,i)=>{
+    const dst=l.pts.map(([x,y])=>[x*W(),y*H()]);
+    const t=matrix3d(l.w,l.h,dst);if(t)l.el.style.transform=t;
+    l.el.style.zIndex=i+1;
+    l.el.classList.toggle('sel',i===sel);
+    l.media.style.display=grid?'none':'block';l.grid.style.display=grid?'block':'none';
+  });
+  drawHandles();
+  document.getElementById('bGrid').classList.toggle('on',grid);
+  const L=layers[sel];
+  document.getElementById('bSound').classList.toggle('on',!!(L&&L.kind==='video'&&!L.muted));
+}
+
+// ---------- 손잡이 ----------
+let handles=[];
+function drawHandles(){
+  handles.forEach(h=>h.remove());handles=[];
+  const l=layers[sel];if(!l)return;
+  l.pts.forEach((p,k)=>handles.push(mkHandle(p[0]*W(),p[1]*H(),k)));
+  const cx=l.pts.reduce((s,p)=>s+p[0],0)/4,cy=l.pts.reduce((s,p)=>s+p[1],0)/4;
+  handles.push(mkHandle(cx*W(),cy*H(),'mv'));
+}
+function mkHandle(x,y,k){
+  const d=document.createElement('div');d.className='h'+(k==='mv'?' mv':'');
+  d.style.left=x+'px';d.style.top=y+'px';d.dataset.k=k;document.body.appendChild(d);return d;
+}
+
+let drag=null;
+document.addEventListener('pointerdown',e=>{
+  if(document.body.classList.contains('show'))return;
+  const h=e.target.closest('.h');
+  if(h){
+    const l=layers[sel];
+    drag={k:h.dataset.k,x:e.clientX,y:e.clientY,start:l.pts.map(p=>p.slice()),fine:e.shiftKey};
+    e.preventDefault();return;
+  }
+  if(e.target.closest('#bar'))return;
+  // 도형을 눌러서 고르기(위에 있는 것부터)
+  for(let i=layers.length-1;i>=0;i--){if(inside(layers[i].pts,e.clientX/W(),e.clientY/H())){
+    if(sel!==i){sel=i;render();}
+    drag={k:'mv',x:e.clientX,y:e.clientY,start:layers[i].pts.map(p=>p.slice())};return;}}
+});
+document.addEventListener('pointermove',e=>{
+  if(!drag)return;const l=layers[sel];if(!l)return;
+  const s=drag.fine?.25:1,dx=(e.clientX-drag.x)*s/W(),dy=(e.clientY-drag.y)*s/H();
+  if(drag.k==='mv')l.pts=drag.start.map(([x,y])=>[x+dx,y+dy]);
+  else{const k=+drag.k;l.pts[k]=[drag.start[k][0]+dx,drag.start[k][1]+dy];}
+  render();
+});
+document.addEventListener('pointerup',()=>{if(drag){drag=null;save();}});
+document.addEventListener('pointercancel',()=>{drag=null;});
+function inside(pts,x,y){ // 점이 사각형 안에 있나
+  let c=false;for(let i=0,j=3;i<4;j=i++){const[xi,yi]=pts[i],[xj,yj]=pts[j];
+    if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))c=!c;}return c;
+}
+
+// 노트북: 화살표로 손잡이 미세 이동(선택한 모서리 = 마지막에 잡은 것)
+let lastCorner='mv';
+document.addEventListener('pointerdown',e=>{const h=e.target.closest('.h');if(h)lastCorner=h.dataset.k;},true);
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&document.body.classList.contains('show')){setShow(false);return;}
+  const l=layers[sel];if(!l)return;
+  const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(!d)return;
+  e.preventDefault();const st=(e.shiftKey?10:1);
+  const mv=([x,y])=>[x+d[0]*st/W(),y+d[1]*st/H()];
+  if(lastCorner==='mv')l.pts=l.pts.map(mv);else l.pts[+lastCorner]=mv(l.pts[+lastCorner]);
+  render();save();
+});
+
+// ---------- 버튼 ----------
+const $=id=>document.getElementById(id);
+function hint(t,ms=2500){const h=$('hint');h.textContent=t;h.classList.add('on');clearTimeout(hint.t);hint.t=setTimeout(()=>h.classList.remove('on'),ms);}
+$('bAdd').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  const kind=f.type.startsWith('video')?'video':'image',url=URL.createObjectURL(f);
+  const [w,h]=await mediaSize(kind,url);
+  const l={id:'m'+Date.now(),kind,w,h,pts:defaultPts(w,h),muted:true};
+  buildEl(l,url);layers.push(l);sel=layers.length-1;render();save();
+  try{await putMedia(l.id,f);}catch(err){hint('파일이 커서 저장을 못 했어요 — 다음에 열면 다시 넣어야 해요',5000);}
+};
+function mediaSize(kind,url){return new Promise(res=>{
+  if(kind==='video'){const v=document.createElement('video');v.preload='metadata';v.muted=true;v.playsInline=true;
+    v.onloadedmetadata=()=>res([v.videoWidth||1280,v.videoHeight||720]);v.onerror=()=>res([1280,720]);v.src=url;}
+  else{const i=new Image();i.onload=()=>res([i.naturalWidth,i.naturalHeight]);i.onerror=()=>res([1280,720]);i.src=url;}
+});}
+$('bNext').onclick=()=>{if(!layers.length)return;sel=(sel+1)%layers.length;render();};
+$('bGrid').onclick=()=>{grid=!grid;render();};
+$('bPlay').onclick=()=>{const vs=layers.filter(l=>l.kind==='video').map(l=>l.media);if(!vs.length)return;
+  const anyPlaying=vs.some(v=>!v.paused);vs.forEach(v=>anyPlaying?v.pause():v.play().catch(()=>{}));};
+$('bSound').onclick=()=>{const l=layers[sel];if(!l||l.kind!=='video')return;l.muted=!l.muted;l.media.muted=l.muted;
+  l.media.play().catch(()=>{});render();save();};
+$('bUp').onclick=()=>{if(sel<0)return;const[l]=layers.splice(sel,1);layers.push(l);sel=layers.length-1;render();save();};
+$('bReset').onclick=()=>{const l=layers[sel];if(!l)return;l.pts=defaultPts(l.w,l.h);render();save();};
+$('bDel').onclick=()=>{const l=layers[sel];if(!l)return;if(!confirm('이 도형을 지울까요?'))return;
+  l.el.remove();layers.splice(sel,1);delMedia(l.id).catch(()=>{});sel=layers.length?layers.length-1:-1;render();save();};
+$('bFull').onclick=()=>{const d=document.documentElement;
+  if(document.fullscreenElement||document.webkitFullscreenElement){(document.exitFullscreen||document.webkitExitFullscreen).call(document);return;}
+  const r=d.requestFullscreen||d.webkitRequestFullscreen;
+  if(r)r.call(d).catch(()=>hint('이 기기는 전체화면 버튼이 안 돼요 — 홈 화면에 추가해서 여세요',5000));
+  else hint('아이폰은 공유 → 홈 화면에 추가 로 열면 주소창 없이 꽉 차요',5000);};
+
+// ---------- 공연 모드 ----------
+let wake=null;
+async function setShow(on){
+  document.body.classList.toggle('show',on);
+  if(on){
+    layers.forEach(l=>{if(l.kind==='video')l.media.play().catch(()=>{});});
+    try{wake=await navigator.wakeLock.request('screen');}catch(e){}
+    hint('세 번 톡톡톡 누르면 편집으로 돌아와요',2500);
+  }else{try{wake&&wake.release();}catch(e){}wake=null;}
+}
+$('bShow').onclick=()=>setShow(true);
+let taps=[];
+document.addEventListener('pointerdown',e=>{
+  if(!document.body.classList.contains('show'))return;
+  const now=Date.now();taps=taps.filter(t=>now-t<700);taps.push(now);
+  if(taps.length>=3){taps=[];setShow(false);}
+});
+document.addEventListener('visibilitychange',async()=>{
+  if(document.visibilityState==='visible'&&document.body.classList.contains('show')){
+    try{wake=await navigator.wakeLock.request('screen');}catch(e){}}
+});
+window.addEventListener('resize',render);
+
+// ---------- 시작: 저장된 것 불러오기 ----------
+(async()=>{
+  await dbReady;
+  let saved=[];try{saved=JSON.parse(localStorage.getItem(KEY)||'[]');}catch(e){}
+  let missing=0;
+  for(const s of saved){
+    let blob=null;try{blob=await getMedia(s.id);}catch(e){}
+    if(!blob){missing++;continue;}
+    const l=Object.assign({},s);buildEl(l,URL.createObjectURL(blob));layers.push(l);
+  }
+  sel=layers.length?layers.length-1:-1;render();
+  if(missing){save();hint(`저장 못 된 파일 ${missing}개는 다시 넣어주세요`,5000);}
+  if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+})();
+</script>
+</body>
+</html>
